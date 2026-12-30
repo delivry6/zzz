@@ -73,6 +73,9 @@ LOGIN_URL = "https://www.midasbuy.com/midasbuy/eg/login#login"
 CARD_URL = "https://www.midasbuy.com/midasbuy/eg/usercenter?from=self#/cardmanage"
 DELAY_BETWEEN_ACCOUNTS = int(os.environ.get("CHECK_DELAY", "25"))
 BAN_PAUSE_SECONDS = int(os.environ.get("BAN_PAUSE", "90"))
+GOTO_TIMEOUT_MS = int(os.environ.get("GOTO_TIMEOUT_MS", "25000"))
+MAX_PROXY_TRIES = int(os.environ.get("MAX_PROXY_TRIES", "10"))
+ALLOW_DIRECT_FALLBACK = os.environ.get("ALLOW_DIRECT_FALLBACK", "0") == "1"
 
 
 def sanitize_field(val):
@@ -192,11 +195,11 @@ def read_accounts(path):
 
 def check_card_linked(page):
     try:
-        page.goto(CARD_URL, wait_until="domcontentloaded", timeout=45000)
+        page.goto(CARD_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
         try:
-            page.wait_for_load_state("networkidle", timeout=12000)
+            page.wait_for_load_state("networkidle", timeout=10000)
         except Exception:
-            time.sleep(5)
+            time.sleep(4)
 
         body = page.inner_text("body").lower()
 
@@ -215,8 +218,8 @@ def check_card_linked(page):
 
 
 def check_account(page, email, password):
-    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_selector("#loginUsername", timeout=45000)
+    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
+    page.wait_for_selector("#loginUsername", timeout=GOTO_TIMEOUT_MS)
     page.fill("#loginUsername", email)
     page.fill("#loginPassword", password)
     page.click("#loginButton")
@@ -261,12 +264,35 @@ def check_account(page, email, password):
     return "مش شغال", "مفيش رد واضح من الموقع في الوقت المحدد", ""
 
 
-def try_in_fresh_context(pw, launch_args, email, password, proxies):
-    candidates = list(proxies) if proxies else [None]
-    random.shuffle(candidates)
-    last_err = None
+def is_proxy_network_error(err):
+    msg = str(err).lower()
+    return any(
+        k in msg
+        for k in (
+            "err_timed_out",
+            "err_proxy_connection_failed",
+            "err_tunnel_connection_failed",
+            "err_socks_connection_failed",
+            "err_connection_reset",
+            "err_connection_refused",
+            "proxy_auth_failed",
+            "timeout",
+        )
+    )
 
-    for chosen_proxy in candidates[:3]:
+
+def try_in_fresh_context(pw, launch_args, email, password, proxies):
+    if proxies:
+        pool = list(proxies)
+        random.shuffle(pool)
+        candidates = pool[: max(1, MAX_PROXY_TRIES)]
+        if ALLOW_DIRECT_FALLBACK:
+            candidates.append(None)
+    else:
+        candidates = [None]
+
+    last_err = None
+    for chosen_proxy in candidates:
         browser = None
         try:
             browser = pw.chromium.launch(
@@ -276,7 +302,7 @@ def try_in_fresh_context(pw, launch_args, email, password, proxies):
             )
             ctx = browser.new_context(locale="ar-EG")
             page = ctx.new_page()
-            page.set_default_timeout(60000)
+            page.set_default_timeout(GOTO_TIMEOUT_MS)
             try:
                 return check_account(page, email, password)
             finally:
@@ -286,14 +312,10 @@ def try_in_fresh_context(pw, launch_args, email, password, proxies):
                     pass
         except Exception as e:
             last_err = e
-            msg = str(e)
-            print(f"PROXY_ERR\t{chosen_proxy}\t{msg}", flush=True)
-            if (
-                chosen_proxy
-                and chosen_proxy.get("server", "").startswith("socks5")
-                and chosen_proxy.get("username")
-            ):
+            print(f"PROXY_ERR\t{chosen_proxy}\t{e}", flush=True)
+            if chosen_proxy is not None and is_proxy_network_error(e):
                 continue
+            raise
         finally:
             if browser is not None:
                 try:
