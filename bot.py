@@ -83,7 +83,12 @@ def parse_proxy_entry(raw_line):
     line = (raw_line or "").strip()
     if not line or line.startswith("#"):
         return None
-    line = re.sub(r"^(?:proxy|socks|http|https)\s*[:=]\s*", lambda m: m.group(0) if "://" in line else "", line, flags=re.I)
+    line = re.sub(
+        r"^(?:proxy|socks|http|https)\s*[:=]\s*",
+        lambda m: m.group(0) if "://" in line else "",
+        line,
+        flags=re.I,
+    )
 
     scheme = None
     rest = line
@@ -257,24 +262,46 @@ def check_account(page, email, password):
 
 
 def try_in_fresh_context(pw, launch_args, email, password, proxies):
-    chosen_proxy = random.choice(proxies) if proxies else None
-    browser = pw.chromium.launch(headless=True, args=launch_args, proxy=chosen_proxy)
-    try:
-        ctx = browser.new_context(locale="ar-EG")
-        page = ctx.new_page()
-        page.set_default_timeout(60000)
+    candidates = list(proxies) if proxies else [None]
+    random.shuffle(candidates)
+    last_err = None
+
+    for chosen_proxy in candidates[:3]:
+        browser = None
         try:
-            return check_account(page, email, password)
-        finally:
+            browser = pw.chromium.launch(
+                headless=True,
+                args=launch_args,
+                proxy=chosen_proxy,
+            )
+            ctx = browser.new_context(locale="ar-EG")
+            page = ctx.new_page()
+            page.set_default_timeout(60000)
             try:
-                ctx.close()
-            except Exception:
-                pass
-    finally:
-        try:
-            browser.close()
-        except Exception:
-            pass
+                return check_account(page, email, password)
+            finally:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+        except Exception as e:
+            last_err = e
+            msg = str(e)
+            print(f"PROXY_ERR\t{chosen_proxy}\t{msg}", flush=True)
+            if (
+                chosen_proxy
+                and chosen_proxy.get("server", "").startswith("socks5")
+                and chosen_proxy.get("username")
+            ):
+                continue
+        finally:
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+
+    raise last_err if last_err else RuntimeError("فشل تشغيل المتصفح")
 
 
 def main():
@@ -290,14 +317,16 @@ def main():
             try:
                 status, note, uc = try_in_fresh_context(pw, launch_args, email, password, proxies)
             except Exception as e:
-                status, note, uc = "مش شغال", f"خطأ أثناء التجربة: {type(e).__name__}", ""
+                err_txt = sanitize_field(str(e))[:180]
+                status, note, uc = "مش شغال", f"خطأ أثناء التجربة: {type(e).__name__}: {err_txt}", ""
             if status == "محظور":
                 print("PAUSE\tالموقع حظر مؤقتاً، استراحة وبعدين إعادة محاولة", flush=True)
                 time.sleep(BAN_PAUSE_SECONDS)
                 try:
                     status, note, uc = try_in_fresh_context(pw, launch_args, email, password, proxies)
                 except Exception as e:
-                    status, note, uc = "مش شغال", f"خطأ أثناء التجربة: {type(e).__name__}", ""
+                    err_txt = sanitize_field(str(e))[:180]
+                    status, note, uc = "مش شغال", f"خطأ أثناء التجربة: {type(e).__name__}: {err_txt}", ""
                 if status == "محظور":
                     status, note = "مش شغال", "الموقع حظر المحاولة مؤقتاً"
             note = sanitize_field(note)
@@ -424,7 +453,11 @@ def load_initial_proxies():
 
 
 def looks_like_proxy_batch(text):
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    lines = [
+        ln.strip()
+        for ln in (text or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
     if not lines:
         return False
     valid = sum(1 for ln in lines if parse_proxy_line(ln) is not None)
