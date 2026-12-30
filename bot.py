@@ -200,72 +200,87 @@ def check_card_linked(page):
         except Exception:
             time.sleep(4)
 
-        texts = []
+        body_text = ""
+        attr_blob = ""
+        last4_list = []
+
         for _ in range(6):
-            texts = []
             try:
-                texts.append(page.inner_text("body").lower())
+                body_text = page.inner_text("body") or ""
             except Exception:
-                pass
+                body_text = ""
+
             try:
-                texts.append(page.content().lower())
-            except Exception:
-                pass
-            for fr in page.frames:
-                try:
-                    texts.append(fr.inner_text("body").lower())
-                except Exception:
-                    pass
-                try:
-                    texts.append(fr.content().lower())
-                except Exception:
-                    pass
-            blob = "\n".join(texts)
-            if any(
-                k in blob
-                for k in (
-                    "visa",
-                    "mastercard",
-                    "master card",
-                    "card",
-                    "بطاقة",
-                    "فيزا",
-                    "ماستركارد",
-                    "••••",
-                    "****",
+                data = page.evaluate(
+                    """() => {
+                        const out = [];
+                        const walk = (root) => {
+                            if (!root) return;
+                            const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                            for (const el of els) {
+                                const tag = (el.tagName || '').toLowerCase();
+                                const cls = (el.className && typeof el.className === 'string') ? el.className : '';
+                                const id = el.id || '';
+                                const alt = el.getAttribute ? (el.getAttribute('alt') || '') : '';
+                                const src = el.getAttribute ? (el.getAttribute('src') || '') : '';
+                                const aria = el.getAttribute ? (el.getAttribute('aria-label') || '') : '';
+                                const title = el.getAttribute ? (el.getAttribute('title') || '') : '';
+                                const txt = (el.childElementCount === 0 && el.innerText) ? el.innerText.trim() : '';
+                                out.push([tag, cls, id, alt, src, aria, title, txt].join(' '));
+                                if (el.shadowRoot) walk(el.shadowRoot);
+                            }
+                        };
+                        walk(document);
+                        return out.join('\\n');
+                    }"""
                 )
+                attr_blob = (data or "").lower()
+            except Exception:
+                attr_blob = ""
+
+            m_nums = re.findall(r"(?:•{2,}|\*{2,}|\.{2,})\s*(\d{4})", body_text)
+            if m_nums:
+                last4_list = list(dict.fromkeys(m_nums))
+                break
+
+            if any(
+                k in (body_text.lower() + " " + attr_blob)
+                for k in ("expires", "remove", "mastercard", "visa", "بطاقاتي")
             ):
                 break
             time.sleep(1.5)
 
-        blob = "\n".join(texts)
+        combined = (body_text + "\n" + attr_blob).lower()
 
         found = []
-        if "visa" in blob or "فيزا" in blob:
-            found.append("Visa")
-        if "mastercard" in blob or "master card" in blob or "ماستركارد" in blob:
+        if re.search(r"master[\s_-]*card|ماستركارد|\bmc\b", combined):
             found.append("Mastercard")
-        if "amex" in blob or "american express" in blob:
+        if re.search(r"\bvisa\b|فيزا", combined):
+            found.append("Visa")
+        if re.search(r"\bamex\b|american[\s_-]*express", combined):
             found.append("Amex")
-        if "discover" in blob:
+        if "discover" in combined:
             found.append("Discover")
-        if "jcb" in blob:
+        if "jcb" in combined:
             found.append("JCB")
-        if "unionpay" in blob:
+        if "unionpay" in combined:
             found.append("UnionPay")
-        if "mada" in blob or "مدى" in blob:
+        if "mada" in combined or "مدى" in combined:
             found.append("Mada")
-        if "meeza" in blob or "ميزة" in blob:
+        if "meeza" in combined or "ميزة" in combined:
             found.append("Meeza")
 
-        if found:
-            return "+".join(dict.fromkeys(found))
+        has_card_ui = bool(last4_list) or ("expires" in combined and "remove" in combined)
 
-        if re.search(
-            r"(?:card|بطاقة|payment|دفع).{0,80}(?:\*{4}|•{4}|\d{4})",
-            blob,
-            flags=re.S,
-        ):
+        if found:
+            label = "+".join(dict.fromkeys(found))
+            if last4_list:
+                return f"{label} ({'/'.join(last4_list)})"
+            return label
+
+        if has_card_ui:
+            if last4_list:
+                return f"Card ({'/'.join(last4_list)})"
             return "بطاقة مرتبطة"
 
         return "مفيش"
