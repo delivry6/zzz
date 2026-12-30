@@ -71,6 +71,7 @@ from playwright.sync_api import sync_playwright
 
 LOGIN_URL = "https://www.midasbuy.com/midasbuy/eg/login#login"
 CARD_URL = "https://www.midasbuy.com/midasbuy/eg/usercenter?from=self#/cardmanage"
+CARDS_API = "https://www.midasbuy.com/h5/overseah5/creditcard/contract"
 DELAY_BETWEEN_ACCOUNTS = int(os.environ.get("CHECK_DELAY", "25"))
 BAN_PAUSE_SECONDS = int(os.environ.get("BAN_PAUSE", "90"))
 GOTO_TIMEOUT_MS = int(os.environ.get("GOTO_TIMEOUT_MS", "15000"))
@@ -192,6 +193,24 @@ def read_accounts(path):
     return accounts
 
 
+def _format_api_cards(cards_data):
+    if not isinstance(cards_data, list) or not cards_data:
+        return None
+    parts = []
+    for c in cards_data:
+        if not isinstance(c, dict):
+            continue
+        brand = sanitize_field(c.get("cardbrand") or c.get("brand") or "Card")
+        mask = re.sub(r"\D+", "", str(c.get("card_mask") or c.get("last4") or ""))
+        if mask:
+            parts.append(f"{brand} ({mask[-4:]})")
+        else:
+            parts.append(brand)
+    if not parts:
+        return None
+    return "+".join(dict.fromkeys(parts))
+
+
 def check_card_linked(page):
     try:
         page.goto(CARD_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
@@ -200,9 +219,41 @@ def check_card_linked(page):
         except Exception:
             time.sleep(4)
 
-        card_info = {"found": [], "last4": []}
+        # 1) محاولة قراءة البطاقات من API المعتمد في MediaSp.py عبر جلسة الصفحة
+        try:
+            api_res = page.evaluate(
+                """async (apiUrl) => {
+                    try {
+                        const r = await fetch(apiUrl, {
+                            method: 'POST',
+                            credentials: 'include',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ appid: '1450015065' })
+                        });
+                        const txt = await r.text();
+                        return JSON.parse(txt);
+                    } catch (e) {
+                        return null;
+                    }
+                }""",
+                CARDS_API,
+            )
+            if isinstance(api_res, dict) and api_res.get("ret") == 0 and api_res.get("data"):
+                formatted = _format_api_cards(api_res["data"])
+                if formatted:
+                    return formatted
+        except Exception:
+            pass
 
-        for _ in range(6):
+        # 2) احتياطي: فحص كرت البطاقة المربوطة في الصفحة
+        card_info = {"found": [], "last4": [], "body_sample": ""}
+
+        for _ in range(8):
+            try:
+                body_txt = page.inner_text("body") or ""
+            except Exception:
+                body_txt = ""
+
             try:
                 res = page.evaluate(
                     """() => {
@@ -219,14 +270,14 @@ def check_card_linked(page):
 
                         const cards = [];
                         for (const root of roots) {
-                            const els = root.querySelectorAll('div, li, section, article, tr, form');
+                            const els = root.querySelectorAll('div, li, section, article, tr, form, button');
                             for (const el of els) {
                                 const txt = (el.innerText || '').trim();
-                                if (!txt || txt.length > 1200) continue;
+                                if (!txt || txt.length > 1500) continue;
                                 const low = txt.toLowerCase();
-                                const hasMask = /(?:•{2,}|\\*{2,}|\\.{2,})\\s*\\d{4}/.test(txt);
-                                const hasAction = low.includes('remove') || low.includes('expires') || low.includes('unlink') || txt.includes('إزالة') || txt.includes('حذف');
-                                if (hasMask && hasAction) {
+                                const hasMask = /(?:•{2,}|\\*{2,}|\\.{2,}|·{2,}|x{2,})\\s*\\d{4}/.test(low);
+                                const hasAction = low.includes('remove') || low.includes('expires') || low.includes('unlink') || txt.includes('إزالة') || txt.includes('حذف') || low.includes('card');
+                                if (hasMask || (hasAction && /\\d{4}/.test(txt))) {
                                     const attrs = [];
                                     for (const sub of el.querySelectorAll('*')) {
                                         const parts = [
@@ -266,7 +317,7 @@ def check_card_linked(page):
                         ];
 
                         for (const item of filtered) {
-                            const matches = [...item.text.matchAll(/(?:•{2,}|\\*{2,}|\\.{2,})\\s*(\\d{4})/g)];
+                            const matches = [...item.text.toLowerCase().matchAll(/(?:•{2,}|\\*{2,}|\\.{2,}|·{2,}|x{2,})\\s*(\\d{4})/g)];
                             for (const m of matches) {
                                 if (!last4.includes(m[1])) last4.push(m[1]);
                             }
@@ -287,10 +338,19 @@ def check_card_linked(page):
             except Exception:
                 res = None
 
-            if res and (res.get("count") or res.get("last4") or res.get("types")):
-                card_info["last4"] = res.get("last4") or []
-                card_info["found"] = res.get("types") or []
+            last4_local = (res.get("last4") if res else None) or []
+            types_local = (res.get("types") if res else None) or []
+
+            if not last4_local and body_txt:
+                m_body = re.findall(r"(?:•{2,}|\*{2,}|\.{2,}|·{2,}|x{2,})\s*(\d{4})", body_txt.lower())
+                if m_body:
+                    last4_local = list(dict.fromkeys(m_body))
+
+            if (res and res.get("count")) or last4_local or types_local:
+                card_info["last4"] = last4_local
+                card_info["found"] = types_local
                 break
+            card_info["body_sample"] = sanitize_field(body_txt)[:250]
             time.sleep(1.5)
 
         last4_list = card_info["last4"]
@@ -304,6 +364,9 @@ def check_card_linked(page):
 
         if last4_list:
             return f"Card ({'/'.join(last4_list)})"
+
+        if card_info["body_sample"]:
+            print(f"CARD_DEBUG\t{card_info['body_sample']}", flush=True)
 
         return "مفيش"
     except Exception as e:
