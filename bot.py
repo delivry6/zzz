@@ -73,8 +73,7 @@ LOGIN_URL = "https://www.midasbuy.com/midasbuy/eg/login#login"
 CARD_URL = "https://www.midasbuy.com/midasbuy/eg/usercenter?from=self#/cardmanage"
 DELAY_BETWEEN_ACCOUNTS = int(os.environ.get("CHECK_DELAY", "25"))
 BAN_PAUSE_SECONDS = int(os.environ.get("BAN_PAUSE", "90"))
-GOTO_TIMEOUT_MS = int(os.environ.get("GOTO_TIMEOUT_MS", "25000"))
-MAX_PROXY_TRIES = int(os.environ.get("MAX_PROXY_TRIES", "10"))
+GOTO_TIMEOUT_MS = int(os.environ.get("GOTO_TIMEOUT_MS", "15000"))
 ALLOW_DIRECT_FALLBACK = os.environ.get("ALLOW_DIRECT_FALLBACK", "0") == "1"
 
 
@@ -197,9 +196,9 @@ def check_card_linked(page):
     try:
         page.goto(CARD_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
         try:
-            page.wait_for_load_state("networkidle", timeout=10000)
+            page.wait_for_load_state("networkidle", timeout=8000)
         except Exception:
-            time.sleep(4)
+            time.sleep(3)
 
         body = page.inner_text("body").lower()
 
@@ -275,6 +274,7 @@ def is_proxy_network_error(err):
             "err_socks_connection_failed",
             "err_connection_reset",
             "err_connection_refused",
+            "err_name_not_resolved",
             "proxy_auth_failed",
             "timeout",
         )
@@ -283,9 +283,8 @@ def is_proxy_network_error(err):
 
 def try_in_fresh_context(pw, launch_args, email, password, proxies):
     if proxies:
-        pool = list(proxies)
-        random.shuffle(pool)
-        candidates = pool[: max(1, MAX_PROXY_TRIES)]
+        candidates = list(proxies)
+        random.shuffle(candidates)
         if ALLOW_DIRECT_FALLBACK:
             candidates.append(None)
     else:
@@ -323,7 +322,7 @@ def try_in_fresh_context(pw, launch_args, email, password, proxies):
                 except Exception:
                     pass
 
-    raise last_err if last_err else RuntimeError("فشل تشغيل المتصفح")
+    raise RuntimeError(f"كل البروكسيات فشلت في الوصول لـ Midasbuy: {last_err}")
 
 
 def main():
