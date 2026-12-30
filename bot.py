@@ -196,21 +196,78 @@ def check_card_linked(page):
     try:
         page.goto(CARD_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
         try:
-            page.wait_for_load_state("networkidle", timeout=8000)
+            page.wait_for_load_state("networkidle", timeout=12000)
         except Exception:
-            time.sleep(3)
+            time.sleep(4)
 
-        body = page.inner_text("body").lower()
+        texts = []
+        for _ in range(6):
+            texts = []
+            try:
+                texts.append(page.inner_text("body").lower())
+            except Exception:
+                pass
+            try:
+                texts.append(page.content().lower())
+            except Exception:
+                pass
+            for fr in page.frames:
+                try:
+                    texts.append(fr.inner_text("body").lower())
+                except Exception:
+                    pass
+                try:
+                    texts.append(fr.content().lower())
+                except Exception:
+                    pass
+            blob = "\n".join(texts)
+            if any(
+                k in blob
+                for k in (
+                    "visa",
+                    "mastercard",
+                    "master card",
+                    "card",
+                    "بطاقة",
+                    "فيزا",
+                    "ماستركارد",
+                    "••••",
+                    "****",
+                )
+            ):
+                break
+            time.sleep(1.5)
 
-        has_visa = "visa" in body
-        has_mc = "mastercard" in body
+        blob = "\n".join(texts)
 
-        if has_visa and has_mc:
-            return "Visa+Mastercard"
-        if has_visa:
-            return "Visa"
-        if has_mc:
-            return "Mastercard"
+        found = []
+        if "visa" in blob or "فيزا" in blob:
+            found.append("Visa")
+        if "mastercard" in blob or "master card" in blob or "ماستركارد" in blob:
+            found.append("Mastercard")
+        if "amex" in blob or "american express" in blob:
+            found.append("Amex")
+        if "discover" in blob:
+            found.append("Discover")
+        if "jcb" in blob:
+            found.append("JCB")
+        if "unionpay" in blob:
+            found.append("UnionPay")
+        if "mada" in blob or "مدى" in blob:
+            found.append("Mada")
+        if "meeza" in blob or "ميزة" in blob:
+            found.append("Meeza")
+
+        if found:
+            return "+".join(dict.fromkeys(found))
+
+        if re.search(
+            r"(?:card|بطاقة|payment|دفع).{0,80}(?:\*{4}|•{4}|\d{4})",
+            blob,
+            flags=re.S,
+        ):
+            return "بطاقة مرتبطة"
+
         return "مفيش"
     except Exception as e:
         return f"خطأ ({type(e).__name__})"
