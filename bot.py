@@ -200,77 +200,101 @@ def check_card_linked(page):
         except Exception:
             time.sleep(4)
 
-        body_text = ""
-        attr_blob = ""
-        last4_list = []
+        card_info = {"found": [], "last4": []}
 
         for _ in range(6):
             try:
-                body_text = page.inner_text("body") or ""
-            except Exception:
-                body_text = ""
-
-            try:
-                data = page.evaluate(
+                res = page.evaluate(
                     """() => {
-                        const out = [];
-                        const walk = (root) => {
-                            if (!root) return;
-                            const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
-                            for (const el of els) {
-                                const tag = (el.tagName || '').toLowerCase();
-                                const cls = (el.className && typeof el.className === 'string') ? el.className : '';
-                                const id = el.id || '';
-                                const alt = el.getAttribute ? (el.getAttribute('alt') || '') : '';
-                                const src = el.getAttribute ? (el.getAttribute('src') || '') : '';
-                                const aria = el.getAttribute ? (el.getAttribute('aria-label') || '') : '';
-                                const title = el.getAttribute ? (el.getAttribute('title') || '') : '';
-                                const txt = (el.childElementCount === 0 && el.innerText) ? el.innerText.trim() : '';
-                                out.push([tag, cls, id, alt, src, aria, title, txt].join(' '));
-                                if (el.shadowRoot) walk(el.shadowRoot);
+                        const norm = (s) => (s || '').toLowerCase();
+                        const roots = [];
+                        const collectRoots = (root) => {
+                            if (!root || !root.querySelectorAll) return;
+                            roots.push(root);
+                            for (const el of root.querySelectorAll('*')) {
+                                if (el.shadowRoot) collectRoots(el.shadowRoot);
                             }
                         };
-                        walk(document);
-                        return out.join('\\n');
+                        collectRoots(document);
+
+                        const cards = [];
+                        for (const root of roots) {
+                            const els = root.querySelectorAll('div, li, section, article, tr, form');
+                            for (const el of els) {
+                                const txt = (el.innerText || '').trim();
+                                if (!txt || txt.length > 1200) continue;
+                                const low = txt.toLowerCase();
+                                const hasMask = /(?:•{2,}|\\*{2,}|\\.{2,})\\s*\\d{4}/.test(txt);
+                                const hasAction = low.includes('remove') || low.includes('expires') || low.includes('unlink') || txt.includes('إزالة') || txt.includes('حذف');
+                                if (hasMask && hasAction) {
+                                    const attrs = [];
+                                    for (const sub of el.querySelectorAll('*')) {
+                                        const parts = [
+                                            sub.tagName || '',
+                                            typeof sub.className === 'string' ? sub.className : '',
+                                            sub.id || '',
+                                            sub.getAttribute ? (sub.getAttribute('alt') || '') : '',
+                                            sub.getAttribute ? (sub.getAttribute('src') || '') : '',
+                                            sub.getAttribute ? (sub.getAttribute('aria-label') || '') : '',
+                                            sub.getAttribute ? (sub.getAttribute('title') || '') : '',
+                                        ];
+                                        attrs.push(parts.join(' '));
+                                    }
+                                    cards.push({
+                                        text: txt,
+                                        meta: norm(txt + ' ' + attrs.join(' ')),
+                                    });
+                                }
+                            }
+                        }
+
+                        const filtered = cards.filter((c, i) =>
+                            !cards.some((o, j) => i !== j && o.text.length < c.text.length && c.text.includes(o.text))
+                        );
+
+                        const last4 = [];
+                        const types = [];
+                        const rules = [
+                            ['Mastercard', /(?:master[\\s_-]*card|ماستركارد|\\bmc\\b)/],
+                            ['Visa', /(?:\\bvisa\\b|فيزا)/],
+                            ['Amex', /(?:\\bamex\\b|american[\\s_-]*express)/],
+                            ['Discover', /\\bdiscover\\b/],
+                            ['JCB', /\\bjcb\\b/],
+                            ['UnionPay', /\\bunionpay\\b/],
+                            ['Mada', /(?:\\bmada\\b|مدى)/],
+                            ['Meeza', /(?:\\bmeeza\\b|ميزة)/],
+                        ];
+
+                        for (const item of filtered) {
+                            const matches = [...item.text.matchAll(/(?:•{2,}|\\*{2,}|\\.{2,})\\s*(\\d{4})/g)];
+                            for (const m of matches) {
+                                if (!last4.includes(m[1])) last4.push(m[1]);
+                            }
+                            for (const [label, rx] of rules) {
+                                if (rx.test(item.meta) && !types.includes(label)) {
+                                    types.push(label);
+                                }
+                            }
+                        }
+
+                        return {
+                            count: filtered.length,
+                            last4,
+                            types,
+                        };
                     }"""
                 )
-                attr_blob = (data or "").lower()
             except Exception:
-                attr_blob = ""
+                res = None
 
-            m_nums = re.findall(r"(?:•{2,}|\*{2,}|\.{2,})\s*(\d{4})", body_text)
-            if m_nums:
-                last4_list = list(dict.fromkeys(m_nums))
-                break
-
-            if any(
-                k in (body_text.lower() + " " + attr_blob)
-                for k in ("expires", "remove", "mastercard", "visa", "بطاقاتي")
-            ):
+            if res and (res.get("count") or res.get("last4") or res.get("types")):
+                card_info["last4"] = res.get("last4") or []
+                card_info["found"] = res.get("types") or []
                 break
             time.sleep(1.5)
 
-        combined = (body_text + "\n" + attr_blob).lower()
-
-        found = []
-        if re.search(r"master[\s_-]*card|ماستركارد|\bmc\b", combined):
-            found.append("Mastercard")
-        if re.search(r"\bvisa\b|فيزا", combined):
-            found.append("Visa")
-        if re.search(r"\bamex\b|american[\s_-]*express", combined):
-            found.append("Amex")
-        if "discover" in combined:
-            found.append("Discover")
-        if "jcb" in combined:
-            found.append("JCB")
-        if "unionpay" in combined:
-            found.append("UnionPay")
-        if "mada" in combined or "مدى" in combined:
-            found.append("Mada")
-        if "meeza" in combined or "ميزة" in combined:
-            found.append("Meeza")
-
-        has_card_ui = bool(last4_list) or ("expires" in combined and "remove" in combined)
+        last4_list = card_info["last4"]
+        found = card_info["found"]
 
         if found:
             label = "+".join(dict.fromkeys(found))
@@ -278,10 +302,8 @@ def check_card_linked(page):
                 return f"{label} ({'/'.join(last4_list)})"
             return label
 
-        if has_card_ui:
-            if last4_list:
-                return f"Card ({'/'.join(last4_list)})"
-            return "بطاقة مرتبطة"
+        if last4_list:
+            return f"Card ({'/'.join(last4_list)})"
 
         return "مفيش"
     except Exception as e:
